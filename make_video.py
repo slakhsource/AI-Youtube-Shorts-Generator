@@ -365,4 +365,158 @@ for i, sc in enumerate(plan["scenes"]):
     dur = get_duration(wav_path)
     frames = max(int(dur * 30), 30)
     scene_mp4 = f"build/scene_{i}.mp4"
-    mode = sc.get("
+    mode = sc.get("mode", "diagram")
+    q = str(sc.get("search_query", topic)).strip() or topic
+
+    rendered = False
+    if mode == "broll":
+        raw_vid = f"build/raw_{i}.mp4"
+        if get_pixabay_video(q, raw_vid):
+            try:
+                subprocess.run(
+                    [
+                        "ffmpeg", "-y", "-stream_loop", "-1", "-i", raw_vid, "-i", wav_path,
+                        "-t", f"{dur:.3f}",
+                        "-vf", "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,fps=30",
+                        "-c:v", "libx264", "-preset", "fast", "-pix_fmt", "yuv420p",
+                        "-c:a", "aac", "-b:a", "192k", "-shortest", scene_mp4,
+                    ],
+                    check=True,
+                )
+                rendered = os.path.exists(scene_mp4) and os.path.getsize(scene_mp4) > 0
+            except Exception as e:
+                print("B-roll render fallback:", e)
+                rendered = False
+
+    if not rendered:
+        img_path = f"build/img_{i}.jpg"
+        got_img = False
+        if mode == "diagram":
+            got_img = make_cf_art(sc.get("art_prompt", topic), img_path, seed=400 + i)
+        if not got_img:
+            got_img = get_archive_photo(q, img_path)
+        if not got_img:
+            got_img = make_cf_art(sc.get("art_prompt", topic), img_path, seed=700 + i)
+
+        if got_img:
+            zoom_expr = "min(zoom+0.0007,1.10)" if i % 2 == 0 else "max(1.10-0.0007*on,1.0)"
+            try:
+                subprocess.run(
+                    [
+                        "ffmpeg", "-y", "-loop", "1", "-i", img_path, "-i", wav_path,
+                        "-t", f"{dur:.3f}",
+                        "-vf", f"scale=1200:2133:force_original_aspect_ratio=increase,crop=1200:2133,zoompan=z='{zoom_expr}':d={frames}:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s=1080x1920:fps=30",
+                        "-c:v", "libx264", "-preset", "fast", "-pix_fmt", "yuv420p",
+                        "-c:a", "aac", "-b:a", "192k", "-shortest", scene_mp4,
+                    ],
+                    check=True,
+                )
+                rendered = os.path.exists(scene_mp4) and os.path.getsize(scene_mp4) > 0
+            except Exception as e:
+                print("Image scene render fallback:", e)
+                rendered = False
+
+    if not rendered:
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-f", "lavfi", "-i", "color=c=#141B29:s=1080x1920:r=30",
+                "-i", wav_path, "-t", f"{dur:.3f}",
+                "-c:v", "libx264", "-preset", "fast", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-b:a", "192k", "-shortest", scene_mp4,
+            ],
+            check=True,
+        )
+
+    def fmt_ts(sec):
+        ms = int((sec - int(sec)) * 1000)
+        s = int(sec)
+        return f"{s // 3600:02d}:{(s % 3600) // 60:02d}:{s % 60:02d},{ms:03d}"
+
+    srt_entries.append(f"{i + 1}\n{fmt_ts(cursor_sec)} --> {fmt_ts(cursor_sec + dur)}\n{narration_text.upper()}\n\n")
+    cursor_sec += dur
+    concat_lines.append(f"file 'scene_{i}.mp4'\n")
+    time.sleep(0.2)
+
+with open("build/list.txt", "w", encoding="utf-8") as f:
+    f.writelines(concat_lines)
+
+srt_path = "build/captions.srt"
+with open(srt_path, "w", encoding="utf-8") as sf_out:
+    sf_out.writelines(srt_entries)
+
+stitched = "build/stitched.mp4"
+subprocess.run(
+    [
+        "ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", "build/list.txt",
+        "-c:v", "libx264", "-preset", "fast", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "192k", stitched,
+    ],
+    check=True,
+)
+
+bg_mp3 = "build/bg.mp3"
+has_music = False
+if FREESOUND_KEY:
+    try:
+        fs = requests.get(
+            "https://freesound.org/apiv2/search/text/",
+            params={
+                "query": f"{plan.get('music_mood', 'ambient documentary')} underscore",
+                "filter": "duration:[30 TO 180]",
+                "fields": "previews",
+                "token": FREESOUND_KEY,
+            },
+            timeout=20,
+        )
+        if fs.status_code == 200 and fs.json().get("results"):
+            prev = fs.json()["results"][0].get("previews", {}).get("preview-hq-mp3")
+            if prev:
+                aud = requests.get(prev, timeout=30)
+                if aud.status_code == 200 and len(aud.content) > 5000:
+                    with open(bg_mp3, "wb") as mf:
+                        mf.write(aud.content)
+                    has_music = True
+    except Exception as e:
+        print("Music skipped:", e)
+
+final_mp4 = "output/final_episode.mp4"
+sub_filter = f"subtitles={srt_path}:force_style='FontName=DejaVu Sans,FontSize=15,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BorderStyle=1,Outline=2,Alignment=2,MarginV=260'"
+vol_db = CFG.get("music_volume_db", -25)
+
+try:
+    if has_music:
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-i", stitched, "-stream_loop", "-1", "-i", bg_mp3,
+                "-filter_complex", f"[0:v]{sub_filter}[v];[1:a]volume={vol_db}dB[bg];[0:a][bg]amix=inputs=2:duration=first[a]",
+                "-map", "[v]", "-map", "[a]",
+                "-c:v", "libx264", "-preset", "fast", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-b:a", "192k", "-shortest", final_mp4,
+            ],
+            check=True,
+        )
+    else:
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-i", stitched, "-vf", sub_filter,
+                "-c:v", "libx264", "-preset", "fast", "-pix_fmt", "yuv420p",
+                "-c:a", "copy", final_mp4,
+            ],
+            check=True,
+        )
+except Exception as e:
+    print("Subtitle/mix fallback to stitched video:", e)
+    subprocess.run(["cp", stitched, final_mp4], check=True)
+
+thumb_path = "output/thumbnail.jpg"
+if not make_cf_art(f"dramatic hero shot of {topic}, high contrast editorial cover", thumb_path, seed=999):
+    subprocess.run(["ffmpeg", "-y", "-i", final_mp4, "-ss", "00:00:01", "-vframes", "1", thumb_path], check=True)
+
+safe_title = str(plan.get("title", topic))[:60]
+safe_desc = str(plan.get("description", f"Explainer on {topic}."))
+
+with open("output/metadata.txt", "w", encoding="utf-8") as mf:
+    mf.write(f"TITLE:\n{safe_title}\n\nDESCRIPTION:\n{safe_desc}\n\nSOURCES & FACTS:\n{facts[:600]}\n")
+
+print("OUTPUT FILES:", os.listdir("output"))
+print("DONE:", safe_title)
